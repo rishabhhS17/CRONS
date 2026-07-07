@@ -123,29 +123,31 @@ const run = async () => {
           .populate("job"); // Load the parent Job document (cronExpression, functionName, payload)
 
         for (const jobExec of jobExecs) {
-          try {
-            // Atomically claim this job by changing status from "pending" to "processing".
-            // The __v filter acts as an optimistic concurrency check:
-            // if another scheduler already updated this document, __v will have changed
-            // and modifiedCount will be 0.
-            // NOTE: See FUTURE_IMPROVEMENTS.md (Bug 2) — __v isn't actually incremented
-            // by updateOne, so this relies on the status change itself for protection.
-            const update = await JobSchedule.updateOne(
-              { _id: jobExec._id, __v: jobExec.__v },
-              { status: "processing" }
+          // Atomically claim this job by changing status from "pending" to "processing".
+          // The __v filter acts as an optimistic concurrency check.
+          //
+          // The claim happens BEFORE the try/finally on purpose: if we lose the race
+          // and `continue`, we must NOT fall into the `finally` that reschedules the
+          // job. Otherwise every scheduler that loses the race would still create a
+          // next-run entry, doubling (then quadrupling) the schedules each cycle.
+          const update = await JobSchedule.updateOne(
+            { _id: jobExec._id, __v: jobExec.__v },
+            { status: "processing" }
+          );
+
+          if (update.modifiedCount === 0) {
+            // Another scheduler beat us to this job — skip it. We are not the owner,
+            // so we do nothing further (the owning scheduler reschedules the next run).
+            console.log(
+              `Job ${jobExec._id} was already being processed by another worker`
             );
+            continue;
+          }
 
-            if (update.modifiedCount === 0) {
-              // Another scheduler beat us to this job — skip it.
-              // WARNING (Bug 1): `continue` inside a try-finally still runs the finally block.
-              // This means we will still create a duplicate next-run JobSchedule entry below.
-              // See FUTURE_IMPROVEMENTS.md for the fix.
-              console.log(
-                `Job ${jobExec._id} was already being processed by another worker`
-              );
-              continue;
-            }
-
+          // We now own this job. Dispatch it to a worker, then schedule its next run.
+          // Only the owner reaches this try/finally, so exactly one next-run entry
+          // is created per job cycle.
+          try {
             // Build the Kafka message for the worker to execute.
             const kafkaMessage = {
               _id: jobExec._id,
@@ -176,11 +178,9 @@ const run = async () => {
           } finally {
             // Schedule the NEXT occurrence of this job by calculating the next
             // datetime from the cron expression and saving a fresh "pending" entry.
-            //
-            // BUG: this block runs even when we `continue` above (JavaScript always
-            // executes finally before a continue/break/return). If two schedulers
-            // race on the same job, both will create a next-run entry, doubling up.
-            // See FUTURE_IMPROVEMENTS.md (Bug 1) for the fix.
+            // Reached only by the scheduler that successfully claimed the job above,
+            // so recurring jobs continue whether this run dispatched or errored,
+            // without ever creating duplicate schedules.
             const interval = cronParser.parseExpression(
               jobExec.job.cronExpression
             );
