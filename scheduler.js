@@ -123,19 +123,25 @@ const run = async () => {
           .populate("job"); // Load the parent Job document (cronExpression, functionName, payload)
 
         for (const jobExec of jobExecs) {
-          // Atomically claim this job by changing status from "pending" to "processing".
-          // The __v filter acts as an optimistic concurrency check.
+          // Atomically claim this job by flipping status from "pending" to "processing".
+          // `status: "pending"` in the filter IS the concurrency guard: MongoDB applies
+          // the update to a single matching document atomically, so only the first
+          // scheduler to match "pending" transitions it — everyone else finds it already
+          // "processing" and matches nothing.
+          //
+          // (Previously this filtered on `__v`, but updateOne with $set does not increment
+          // Mongoose's __v, so that check never actually changed and gave no protection.)
           //
           // The claim happens BEFORE the try/finally on purpose: if we lose the race
           // and `continue`, we must NOT fall into the `finally` that reschedules the
           // job. Otherwise every scheduler that loses the race would still create a
           // next-run entry, doubling (then quadrupling) the schedules each cycle.
-          const update = await JobSchedule.updateOne(
-            { _id: jobExec._id, __v: jobExec.__v },
+          const claimed = await JobSchedule.findOneAndUpdate(
+            { _id: jobExec._id, status: "pending" },
             { status: "processing" }
           );
 
-          if (update.modifiedCount === 0) {
+          if (!claimed) {
             // Another scheduler beat us to this job — skip it. We are not the owner,
             // so we do nothing further (the owning scheduler reschedules the next run).
             console.log(
