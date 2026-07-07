@@ -1,27 +1,44 @@
+// Scheduler process — elects a master, distributes due jobs via Kafka, and rescheduling.
+// Start with: npm run start-scheduler
+// Scale by running multiple instances; Redis master election ensures only one distributes at a time.
 const cronParser = require("cron-parser");
 const { connectToKafka, jobDistributionTopic, jobTopic } = require("./kafka");
-require("./models/Job");
+require("./models/Job"); // Register the Job model so JobSchedule.populate("job") works
 const JobSchedule = require("./models/JobSchedule");
 const connectToRedis = require("./redis");
 const connectToMongoDB = require("./database-connection");
 
+// Unique identifier for this scheduler instance: hostname + PID.
+// Used as the Redis lock value (so we can tell which instance is master)
+// and as the worker registration key.
 const workerId = `${require("os").hostname()}-${process.pid}`;
 
 const run = async () => {
   const redis = await connectToRedis();
   await connectToMongoDB();
 
+  // All scheduler instances share Kafka group "scheduler", so job_distribution
+  // messages are load-balanced: each message goes to exactly one scheduler.
   const { producer, consumer } = connectToKafka("scheduler");
 
-  // Worker Registration
+  // --- Worker Registration ---
+  // Registers this scheduler in Redis so the master knows how many
+  // instances exist when dividing jobs into pages.
   const registerWorker = async () => {
     await redis.sadd("registeredWorkers", workerId);
   };
 
+  // Removes this scheduler from Redis on clean shutdown.
+  // If the process crashes hard, the entry stays until manually cleaned.
+  // See FUTURE_IMPROVEMENTS.md (Bug 4) for the heartbeat-based fix.
   const deregisterWorker = async () => {
     await redis.srem("registeredWorkers", workerId);
   };
 
+  // --- Job Distribution (master only) ---
+  // Reads the count of due pending jobs and the count of registered schedulers,
+  // then sends one Kafka message per scheduler telling it which page of jobs to fetch.
+  // This spreads the database query load evenly across all running instances.
   const distributeJobs = async () => {
     const totalWorkers = await redis.scard("registeredWorkers");
     const currentTime = new Date();
@@ -31,23 +48,21 @@ const run = async () => {
       scheduledTime: { $lte: currentTime },
     });
 
+    // Each scheduler will fetch at most `limit` jobs from its page.
     const limit = Math.ceil(totalJobs / totalWorkers);
 
     if (limit === 0) {
-      return;
+      return; // No due jobs right now — nothing to distribute
     }
 
+    // Build pagination descriptors: one per registered worker.
     const offsets = [];
-
     for (let i = 1; i <= totalWorkers; i++) {
-      const pageNumber = i;
-
-      offsets.push({
-        pageNumber,
-        limit,
-      });
+      offsets.push({ pageNumber: i, limit });
     }
 
+    // Send all pagination messages to Kafka in one batch.
+    // Each scheduler instance (consumer in "scheduler" group) receives one message.
     await producer.send({
       topic: jobDistributionTopic,
       messages: offsets.map((offset) => ({
@@ -56,59 +71,82 @@ const run = async () => {
     });
   };
 
-  // Master logic
+  // --- Master Election ---
+  // Runs every 5 seconds. Uses a Redis distributed lock (SET NX EX) to elect
+  // exactly one master among all running scheduler instances.
+  //
+  // SET schedulerLock <workerId> NX EX 5:
+  //   NX = only set if the key does NOT exist (atomic test-and-set)
+  //   EX 5 = key expires after 5 seconds (automatic failover if master crashes)
+  //
+  // The instance that wins the SET call becomes master and calls distributeJobs().
+  // All others do nothing and wait for the next 5-second cycle.
   const becomeMaster = async () => {
     const lock = await redis.set("schedulerLock", workerId, "NX", "EX", 5);
 
     if (lock) {
-      // If we got the lock, we are the master
       console.log("I am the master");
       await distributeJobs();
     } else {
       console.log("I am the slave");
     }
 
+    // Schedule next election in 5 seconds (matches the lock TTL).
     setTimeout(becomeMaster, 5000);
   };
 
-  // Kafka Job Distribution Consumer
+  // --- Kafka Consumer: job_distribution ---
+  // Every scheduler instance (master and slaves alike) consumes from this topic.
+  // The master sends N messages; Kafka distributes one message per scheduler.
+  // Each scheduler fetches its assigned page of jobs and dispatches them individually.
   const setupKafkaConsumer = async () => {
     console.log("Consuming from topic:", jobDistributionTopic);
     await consumer.connect();
-
     await consumer.subscribe({ topic: jobDistributionTopic });
-
     console.log("Scheduler started");
 
     consumer.run({
       eachMessage: async ({ topic, partition, message }) => {
+        // { pageNumber: number, limit: number }
         const pagination = JSON.parse(message.value);
         const currentTime = new Date();
 
+        // Fetch this scheduler's assigned page of due pending jobs.
+        // Sorted by scheduledTime so oldest overdue jobs are processed first.
         const jobExecs = await JobSchedule.find({
           status: "pending",
           scheduledTime: { $lte: currentTime },
         })
-          .sort("scheduledTime") // Order by scheduled time
+          .sort("scheduledTime")
           .skip((pagination.pageNumber - 1) * pagination.limit)
           .limit(pagination.limit)
-          .populate("job");
+          .populate("job"); // Load the parent Job document (cronExpression, functionName, payload)
 
         for (const jobExec of jobExecs) {
           try {
+            // Atomically claim this job by changing status from "pending" to "processing".
+            // The __v filter acts as an optimistic concurrency check:
+            // if another scheduler already updated this document, __v will have changed
+            // and modifiedCount will be 0.
+            // NOTE: See FUTURE_IMPROVEMENTS.md (Bug 2) — __v isn't actually incremented
+            // by updateOne, so this relies on the status change itself for protection.
             const update = await JobSchedule.updateOne(
               { _id: jobExec._id, __v: jobExec.__v },
               { status: "processing" }
             );
 
-            if (update.nModified === 0) {
+            if (update.modifiedCount === 0) {
+              // Another scheduler beat us to this job — skip it.
+              // WARNING (Bug 1): `continue` inside a try-finally still runs the finally block.
+              // This means we will still create a duplicate next-run JobSchedule entry below.
+              // See FUTURE_IMPROVEMENTS.md for the fix.
               console.log(
                 `Job ${jobExec._id} was already being processed by another worker`
               );
-
               continue;
             }
 
+            // Build the Kafka message for the worker to execute.
             const kafkaMessage = {
               _id: jobExec._id,
               jobId: jobExec.job._id,
@@ -119,15 +157,14 @@ const run = async () => {
 
             console.log("Sending job:", kafkaMessage);
 
+            // Send the job to the job_runner topic. A worker will pick it up and execute it.
             await producer.send({
               topic: jobTopic,
-              messages: [
-                {
-                  value: JSON.stringify(kafkaMessage),
-                },
-              ],
+              messages: [{ value: JSON.stringify(kafkaMessage) }],
             });
           } catch (error) {
+            // Something went wrong dispatching this job (Kafka error, DB error, etc.).
+            // Mark it failed so it doesn't stay stuck in "processing".
             console.error(
               `Error processing job:" ${jobExec.job.id} - ${error.message}`
             );
@@ -137,6 +174,13 @@ const run = async () => {
               { status: "failed" }
             );
           } finally {
+            // Schedule the NEXT occurrence of this job by calculating the next
+            // datetime from the cron expression and saving a fresh "pending" entry.
+            //
+            // BUG: this block runs even when we `continue` above (JavaScript always
+            // executes finally before a continue/break/return). If two schedulers
+            // race on the same job, both will create a next-run entry, doubling up.
+            // See FUTURE_IMPROVEMENTS.md (Bug 1) for the fix.
             const interval = cronParser.parseExpression(
               jobExec.job.cronExpression
             );
@@ -156,20 +200,16 @@ const run = async () => {
     });
   };
 
-  // Register on start-up
-  await registerWorker();
+  // --- Startup sequence ---
+  await registerWorker();        // Tell Redis we exist
+  await producer.connect();      // Connect Kafka producer before becomeMaster() sends messages
+  await setupKafkaConsumer();    // Start consuming job_distribution messages
+  becomeMaster();                // Start the master-election loop (runs every 5s)
 
-  producer.connect();
-
-  setupKafkaConsumer();
-
-  becomeMaster();
-
-  // Deregister on shutdown
+  // --- Graceful shutdown ---
   process.on("SIGINT", async () => {
-    console.log("SIGTERM signal received.");
-
-    await deregisterWorker();
+    console.log("SIGINT signal received.");
+    await deregisterWorker(); // Remove from Redis so master doesn't distribute to us
     process.exit();
   });
   process.on("SIGTERM", async () => {
